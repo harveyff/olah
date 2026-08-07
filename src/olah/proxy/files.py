@@ -60,17 +60,17 @@ from olah.proxy.result import ProxyResult, single_chunk_body
 
 logger = logging.getLogger(__name__)
 
-# One in-flight cache writer per file path — prevents concurrent block assembly races.
-_file_cache_locks: Dict[str, asyncio.Lock] = {}
-_file_cache_locks_guard = asyncio.Lock()
+# Short critical section only for cache directory/meta creation (not the whole GET).
+_file_init_locks: Dict[str, asyncio.Lock] = {}
+_file_init_locks_guard = asyncio.Lock()
 
 
-async def _acquire_file_cache_lock(save_path: str) -> asyncio.Lock:
-    async with _file_cache_locks_guard:
-        lock = _file_cache_locks.get(save_path)
+async def _acquire_file_init_lock(save_path: str) -> asyncio.Lock:
+    async with _file_init_locks_guard:
+        lock = _file_init_locks.get(save_path)
         if lock is None:
             lock = asyncio.Lock()
-            _file_cache_locks[save_path] = lock
+            _file_init_locks[save_path] = lock
     await lock.acquire()
     return lock
 
@@ -289,6 +289,13 @@ async def _get_file_range_from_remote(
     start_pos: int,
     end_pos: int,
 ):
+    """Stream upstream bytes to the client immediately.
+
+    Cache correctness is enforced at block commit time (full-block persist +
+    read validation), not by buffering an entire range before the first yield.
+    Retries are only allowed before any byte has been yielded; after that the
+    client must retry the HTTP request.
+    """
     expected_len = end_pos - start_pos
     last_err: Optional[BaseException] = None
     retry_max = int(os.getenv("OLAH_REMOTE_RETRY_MAX", str(OLAH_REMOTE_RETRY_MAX)))
@@ -300,7 +307,7 @@ async def _get_file_range_from_remote(
                 end_pos,
                 f"upstream range retry attempt {attempt}/{retry_max}",
             )
-        collected = bytearray()
+        yielded = 0
         try:
             async for chunk in _get_file_range_from_remote_once(
                 client,
@@ -309,26 +316,33 @@ async def _get_file_range_from_remote(
                 start_pos,
                 end_pos,
             ):
-                collected.extend(chunk)
-            if len(collected) != expected_len:
+                if not chunk:
+                    continue
+                yielded += len(chunk)
+                yield bytes(chunk)
+            if yielded != expected_len:
                 raise Exception(
                     f"The content of the response is incomplete. "
                     f"File size: {cache_file._get_file_size()}. "
                     f"Start-end: {start_pos}-{end_pos}. "
-                    f"Expected: {expected_len}. Accepted: {len(collected)}"
+                    f"Expected: {expected_len}. Accepted: {yielded}"
                 )
-            for offset in range(0, len(collected), CHUNK_SIZE):
-                yield bytes(collected[offset : offset + CHUNK_SIZE])
             return
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             last_err = exc
-            if attempt >= retry_max or not is_transient_upstream_error(exc):
+            # Never retry after bytes were already sent to the client.
+            if (
+                yielded > 0
+                or attempt >= retry_max
+                or not is_transient_upstream_error(exc)
+            ):
                 raise
             wait = min(2 ** (attempt - 1), 30)
             logger.warning(
-                "Upstream range %d-%d failed (attempt %d/%d): %s; retry in %ss",
+                "Upstream range %d-%d failed before first byte "
+                "(attempt %d/%d): %s; retry in %ss",
                 start_pos,
                 end_pos,
                 attempt,
@@ -422,16 +436,20 @@ async def _file_chunk_get(
     cache_block_size = getattr(
         app.state.app_settings.config, "cache_block_size", LFS_FILE_BLOCK
     )
-    cache_lock: Optional[asyncio.Lock] = None
-    if allow_cache:
-        cache_lock = await _acquire_file_cache_lock(save_path)
-    # Redirect Chunks
+    # Only serialize cache bootstrap; streaming/fetch must not hold a file lock.
     if os.path.exists(save_path):
         cache_file = OlahCache(save_path)
     else:
-        cache_file = OlahCache.create(save_path, block_size=cache_block_size)
-        cache_file.resize(file_size=file_size)
-    
+        init_lock = await _acquire_file_init_lock(save_path)
+        try:
+            if os.path.exists(save_path):
+                cache_file = OlahCache(save_path)
+            else:
+                cache_file = OlahCache.create(save_path, block_size=cache_block_size)
+                cache_file.resize(file_size=file_size)
+        finally:
+            init_lock.release()
+
     # Refresh access time
     touch_file_access_time(save_path)
     try:
@@ -469,27 +487,14 @@ async def _file_chunk_get(
                         )
 
                     cur_pos = sub_start
+                    # Assembler for cache commit only. Partial/non-terminal blocks
+                    # are never persisted (_should_persist_block).
                     stream_cache = bytearray()
-                    stream_reset_nonce = cache_file._stream_reset_nonce
-                    blocks_written: set = set()
                     last_block, last_block_start_pos, last_block_end_pos = get_block_info(
                         cur_pos, block_size, cache_file._get_file_size()
                     )
-                    cur_block = last_block
                     try:
                         async for chunk in generator:
-                            if cache_file._stream_reset_nonce != stream_reset_nonce:
-                                stream_reset_nonce = cache_file._stream_reset_nonce
-                                stream_cache = bytearray()
-                                cur_pos = sub_start
-                                blocks_written.clear()
-                                last_block, last_block_start_pos, last_block_end_pos = get_block_info(
-                                    cur_pos,
-                                    block_size,
-                                    cache_file._get_file_size(),
-                                )
-                                cur_block = last_block
-
                             if len(chunk) != 0:
                                 yield bytes(chunk)
                                 stream_cache += chunk
@@ -504,13 +509,14 @@ async def _file_chunk_get(
                             )
                             raw_block = stream_cache[:split_pos]
                             stream_cache = stream_cache[split_pos:]
+                            # Promote only complete blocks; half-block client
+                            # ranges simply never satisfy this and never poison cache.
                             if len(raw_block) == block_size:
                                 await _write_block_safely(
                                     cache_file,
                                     last_block,
                                     raw_block,
                                     allow_cache,
-                                    blocks_written,
                                 )
                             last_block, last_block_start_pos, last_block_end_pos = get_block_info(
                                 cur_pos, block_size, cache_file._get_file_size()
@@ -531,23 +537,16 @@ async def _file_chunk_get(
                                         final_block,
                                         raw_block,
                                         allow_cache,
-                                        blocks_written,
                                     )
 
                     if cur_pos != sub_end:
-                        if is_remote:
-                            for block_index in blocks_written:
-                                cache_file._invalidate_block(
-                                    block_index,
-                                    "incomplete remote segment at end of stream",
-                                )
-                            raise Exception(
-                                f"The size of remote range ({sub_end - sub_start}) is different from sent size ({cur_pos - sub_start})."
-                            )
-                        else:
-                            raise Exception(
-                                f"The size of cached range ({sub_end - sub_start}) is different from sent size ({cur_pos - sub_start})."
-                            )
+                        # Do not invalidate already-committed full blocks on a
+                        # truncated stream; clients retry the HTTP request.
+                        raise Exception(
+                            f"The size of {'remote' if is_remote else 'cached'} range "
+                            f"({sub_end - sub_start}) is different from sent size "
+                            f"({cur_pos - sub_start})."
+                        )
 
         if (
             allow_cache
@@ -561,8 +560,6 @@ async def _file_chunk_get(
             )
     finally:
         cache_file.close()
-        if cache_lock is not None:
-            cache_lock.release()
 
 
 async def _stream_single_range(

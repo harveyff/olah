@@ -303,7 +303,15 @@ class OlahCache(object):
             self._invalidate_block(block_index, reason)
 
     def request_stream_reset(self, start_pos: int, end_pos: int, reason: str) -> None:
-        self.invalidate_blocks_in_range(start_pos, end_pos, reason)
+        # Only signal in-flight assemblers to drop uncommitted buffers.
+        # Never delete already-committed blocks on transient upstream retry.
+        logger.info(
+            "Stream reset for %s bytes=%d-%d: %s",
+            self.path,
+            start_pos,
+            end_pos,
+            reason,
+        )
         self._stream_reset_nonce += 1
 
     def is_complete(self) -> bool:
