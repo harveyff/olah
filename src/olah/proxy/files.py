@@ -594,61 +594,6 @@ async def _stream_single_range(
         yield chunk
 
 
-async def _file_chunk_head(
-    app,
-    save_path: str,
-    head_path: str,
-    client: httpx.AsyncClient,
-    method: str,
-    url: str,
-    headers: Dict[str, str],
-    allow_cache: bool,
-    file_size: int,
-):
-    if app.state.app_settings.config.offline:
-        yield b""
-        return
-
-    retry_max = int(os.getenv("OLAH_REMOTE_RETRY_MAX", str(OLAH_REMOTE_RETRY_MAX)))
-    last_err: Optional[BaseException] = None
-    for attempt in range(1, retry_max + 1):
-        try:
-            async with client.stream(
-                method=method,
-                url=url,
-                headers=headers,
-                timeout=worker_api_timeout(),
-            ) as response:
-                async for raw_chunk in (
-                    response.aiter_bytes(CHUNK_SIZE)
-                    if hasattr(response, "aiter_bytes")
-                    else response.aiter_raw()
-                ):
-                    if not raw_chunk:
-                        continue
-                    yield raw_chunk
-            return
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            last_err = exc
-            if attempt >= retry_max or not is_transient_upstream_error(exc):
-                raise
-            wait = min(2 ** (attempt - 1), 30)
-            logger.warning(
-                "Upstream HEAD %s failed (attempt %d/%d): %s; retry in %ss",
-                url,
-                attempt,
-                retry_max,
-                exc,
-                wait,
-            )
-            await asyncio.sleep(wait)
-
-    if last_err is not None:
-        raise last_err
-
-
 async def _resource_etag(hf_url: str, authorization: Optional[str]=None, offline: bool = False) -> Optional[str]:
     ret_etag = None
     sha256_hash = hashlib.sha256()
@@ -915,6 +860,11 @@ async def _file_realtime_stream(
         )
 
     async def body_iter() -> AsyncIterator[bytes]:
+        if method.lower() == "head":
+            # The headers above already answer a HEAD. Asking upstream again
+            # here held the response open, and behind nginx keepalive every
+            # request queued on that connection waited for it.
+            return
         async with create_stream_client() as client:
             if method.lower() == "get":
                 if range_header is None:
@@ -965,19 +915,6 @@ async def _file_realtime_stream(
                             yield each_chunk
                         yield b"\r\n"
                     yield f"--{boundary}--\r\n".encode("ascii")
-            elif method.lower() == "head":
-                async for each_chunk in _file_chunk_head(
-                    app=app,
-                    save_path=save_path,
-                    head_path=head_path,
-                    client=client,
-                    method=method,
-                    url=hf_url,
-                    headers=request_headers,
-                    allow_cache=allow_cache,
-                    file_size=0,
-                ):
-                    yield each_chunk
             else:
                 raise Exception(f"Unsupported method: {method}")
 

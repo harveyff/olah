@@ -234,7 +234,7 @@ async def test_file_realtime_stream_builds_headers_and_streams_get_chunks(monkey
 
 
 @pytest.mark.asyncio
-async def test_file_realtime_stream_uses_head_stream_for_head_requests(monkeypatch, tmp_path):
+async def test_file_realtime_stream_answers_head_without_asking_upstream_again(monkeypatch, tmp_path):
     async def fake_pathsinfo_generator(*args, **kwargs):
         return ProxyResult(
             status_code=200,
@@ -245,12 +245,12 @@ async def test_file_realtime_stream_uses_head_stream_for_head_requests(monkeypat
     async def fake_resource_etag(*args, **kwargs):
         return '"etag-head"'
 
-    async def fake_file_chunk_head(**kwargs):
-        yield b"ignored-head-body"
+    def no_upstream_stream():
+        raise AssertionError("a HEAD must not open an upstream stream")
 
     monkeypatch.setattr(proxy_files, "pathsinfo_generator", fake_pathsinfo_generator)
     monkeypatch.setattr(proxy_files, "_resource_etag", fake_resource_etag)
-    monkeypatch.setattr(proxy_files, "_file_chunk_head", fake_file_chunk_head)
+    monkeypatch.setattr(proxy_files, "create_stream_client", no_upstream_stream)
 
     result = await proxy_files._file_realtime_stream(
         app=_make_app(tmp_path),
@@ -273,7 +273,7 @@ async def test_file_realtime_stream_uses_head_stream_for_head_requests(monkeypat
     assert result.headers["accept-ranges"] == "bytes"
     assert "content-range" not in result.headers
     assert result.headers["etag"] == '"etag-head"'
-    assert body == [b"ignored-head-body"]
+    assert body == []
 
 
 @pytest.mark.asyncio
@@ -810,11 +810,6 @@ async def _head(tmp_path, commit, allow_cache=True):
     return result.status_code, result.headers
 
 
-async def _no_head_body(**kwargs):
-    if False:
-        yield b""
-
-
 @pytest.mark.asyncio
 async def test_head_at_a_commit_asks_upstream_for_the_etag_once(monkeypatch, tmp_path):
     calls = []
@@ -825,7 +820,6 @@ async def test_head_at_a_commit_asks_upstream_for_the_etag_once(monkeypatch, tmp
 
     monkeypatch.setattr(proxy_files, "pathsinfo_generator", _size_pathsinfo(3))
     monkeypatch.setattr(proxy_files, "_resource_etag", fake_resource_etag)
-    monkeypatch.setattr(proxy_files, "_file_chunk_head", _no_head_body)
 
     for _ in range(2):
         status, headers = await _head(tmp_path, _SHA)
@@ -859,7 +853,6 @@ async def test_head_etag_is_not_cached_for_a_branch_or_when_caching_is_off(monke
 
     monkeypatch.setattr(proxy_files, "pathsinfo_generator", _size_pathsinfo(3))
     monkeypatch.setattr(proxy_files, "_resource_etag", fake_resource_etag)
-    monkeypatch.setattr(proxy_files, "_file_chunk_head", _no_head_body)
 
     await _head(tmp_path, "main")
     await _head(tmp_path, "main")

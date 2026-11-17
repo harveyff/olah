@@ -50,13 +50,8 @@ def test_file_realtime_stream_handles_zero_length_head(monkeypatch, tmp_path):
     async def fake_resource_etag(*args, **kwargs):
         return '"empty-etag"'
 
-    async def fake_file_chunk_head(*args, **kwargs):
-        if False:
-            yield b""
-
     monkeypatch.setattr(proxy_files, "pathsinfo_generator", fake_pathsinfo_generator)
     monkeypatch.setattr(proxy_files, "_resource_etag", fake_resource_etag)
-    monkeypatch.setattr(proxy_files, "_file_chunk_head", fake_file_chunk_head)
 
     async def run():
         result = await proxy_files._file_realtime_stream(
