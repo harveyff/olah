@@ -6,7 +6,7 @@ from fastapi.responses import Response
 from olah.errors import error_repo_not_found, error_revision_not_found
 from olah.proxy.result import ProxyResult
 from olah.server_access import RepoRef
-from olah.utils.repo_utils import check_commit_hf, get_commit_hf, get_newest_commit_hf
+from olah.utils.repo_utils import check_commit_hf, get_commit_hf, get_commit_hf_offline, get_newest_commit_hf
 
 
 @dataclass(frozen=True)
@@ -29,6 +29,17 @@ async def get_latest_commit(app, repo: RepoRef, authorization: Optional[str]) ->
     )
 
 
+def _is_commit_sha(commit: Optional[str]) -> bool:
+    return commit is not None and len(commit) == 40 and all(c in "0123456789abcdef" for c in commit)
+
+
+async def _cached_commit(app, repo: RepoRef, commit: str) -> Optional[str]:
+    try:
+        return await get_commit_hf_offline(app, repo.repo_type, repo.org, repo.repo, commit)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
 async def resolve_requested_commit(
     app,
     repo: RepoRef,
@@ -37,6 +48,14 @@ async def resolve_requested_commit(
     repo_visible: bool = False,
     missing_commit_response: Literal["repo_not_found", "revision_not_found"] = "revision_not_found",
 ) -> Tuple[Optional[ResolvedCommit], Optional[Response]]:
+    # A sha names one commit for good. When its metadata is already cached,
+    # asking upstream again only adds its timeouts: both checks below fall
+    # back to that same cache when upstream fails.
+    if _is_commit_sha(requested_commit):
+        cached = await _cached_commit(app, repo, requested_commit)
+        if cached == requested_commit:
+            return ResolvedCommit(requested=requested_commit, resolved=cached), None
+
     if not app.state.app_settings.config.offline:
         # check_commit_hf is best-effort; get_commit_hf below is authoritative.
         if not repo_visible:

@@ -648,3 +648,61 @@ def test_refs_offline_never_asks_upstream(monkeypatch):
     client, calls = _refs_client(monkeypatch, lambda r: _httpx.Response(200, content=_REFS_BODY), offline=True)
     assert client.get("/api/models/unsloth/r/refs").status_code == 504
     assert calls == []
+
+
+_PINNED = "4af51b3542f775b0a8e4b310bfb3f17e01c306c9"
+
+
+def _upstream_must_not_be_asked(monkeypatch):
+    async def fail(*args, **kwargs):
+        raise AssertionError("upstream asked about a cached commit")
+
+    monkeypatch.setattr(server_upstream, "check_commit_hf", fail)
+    monkeypatch.setattr(server_upstream, "get_commit_hf", fail)
+
+
+@pytest.mark.asyncio
+async def test_resolve_requested_commit_serves_a_cached_sha_without_upstream(monkeypatch):
+    app = _make_app()
+    repo = server_access.build_repo_ref("models", "team", "demo")
+
+    async def cached(app, repo_type, org, repo_name, commit):
+        return commit
+
+    monkeypatch.setattr(server_upstream, "get_commit_hf_offline", cached)
+    _upstream_must_not_be_asked(monkeypatch)
+
+    resolved, error = await server_upstream.resolve_requested_commit(app, repo, _PINNED, None)
+
+    assert error is None
+    assert resolved == server_upstream.ResolvedCommit(requested=_PINNED, resolved=_PINNED)
+
+
+@pytest.mark.asyncio
+async def test_resolve_requested_commit_asks_upstream_for_branches_and_uncached_shas(monkeypatch):
+    app = _make_app()
+    repo = server_access.build_repo_ref("models", "team", "demo")
+    offline, upstream = [], []
+
+    async def not_cached(app, repo_type, org, repo_name, commit):
+        offline.append(commit)
+        return None
+
+    async def fake_check_commit_hf(app, repo_type, org, repo_name, commit, authorization=None):
+        return True
+
+    async def fake_get_commit_hf(app, repo_type, org, repo_name, commit, authorization=None):
+        upstream.append(commit)
+        return _PINNED
+
+    monkeypatch.setattr(server_upstream, "get_commit_hf_offline", not_cached)
+    monkeypatch.setattr(server_upstream, "check_commit_hf", fake_check_commit_hf)
+    monkeypatch.setattr(server_upstream, "get_commit_hf", fake_get_commit_hf)
+
+    for requested in ("main", _PINNED, _PINNED.upper()):
+        resolved, error = await server_upstream.resolve_requested_commit(app, repo, requested, None)
+        assert error is None
+        assert resolved.resolved == _PINNED
+
+    assert offline == [_PINNED]
+    assert upstream == ["main", _PINNED, _PINNED.upper()]
