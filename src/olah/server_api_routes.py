@@ -5,6 +5,11 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT.
 
+import base64
+import hashlib
+import json
+import os
+import tempfile
 import traceback
 from typing import Annotated, Dict, List, Literal, Optional, Tuple
 from urllib.parse import urljoin
@@ -301,6 +306,56 @@ _REFS_LAST_GOOD: Dict[str, Tuple[bytes, Dict[str, str]]] = {}
 _REFS_DROPPED_HEADERS = ("content-encoding", "content-length", "transfer-encoding", "connection")
 
 
+def _refs_disk_path(config, key: str) -> Optional[str]:
+    repos_path = getattr(config, "repos_path", None)
+    if not repos_path:
+        return None
+    name = hashlib.sha256(key.encode("utf-8")).hexdigest() + ".json"
+    return os.path.join(repos_path, "api", "refs", name)
+
+
+def _load_refs_last_good(config, key: str) -> Optional[Tuple[bytes, Dict[str, str]]]:
+    # Kept on disk as well: a restart used to forget every answer, and the
+    # first /refs after it waited out the upstream timeout for a 504.
+    last_good = _REFS_LAST_GOOD.get(key)
+    if last_good is not None:
+        return last_good
+    path = _refs_disk_path(config, key)
+    if path is None:
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            stored = json.load(f)
+        last_good = (base64.b64decode(stored["content"]), dict(stored["headers"]))
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    _REFS_LAST_GOOD[key] = last_good
+    return last_good
+
+
+def _store_refs_last_good(config, key: str, content: bytes, headers: Dict[str, str]) -> None:
+    _REFS_LAST_GOOD[key] = (content, headers)
+    path = _refs_disk_path(config, key)
+    if path is None:
+        return
+    tmp = None
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".refs.", suffix=".tmp")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"content": base64.b64encode(content).decode("ascii"), "headers": headers}, f)
+        os.replace(tmp, path)
+        tmp = None
+    except OSError:
+        pass
+    finally:
+        if tmp is not None:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
 def _refs_response(content: bytes, status_code: int, headers: Dict[str, str]) -> Response:
     return Response(content=content, status_code=status_code, headers=headers)
 
@@ -313,7 +368,7 @@ async def refs_proxy_common(request: Request, repo_ref) -> Response:
     config = request.app.state.app_settings.config
     authorization = request.headers.get("authorization", None)
     key = f"{repo_ref.repo_type}/{repo_ref.org_repo}|{authorization or ''}"
-    last_good = _REFS_LAST_GOOD.get(key)
+    last_good = _load_refs_last_good(config, key)
     if config.offline:
         if last_good is not None:
             return _refs_response(last_good[0], 200, last_good[1])
@@ -339,7 +394,7 @@ async def refs_proxy_common(request: Request, repo_ref) -> Response:
         k.lower(): v for k, v in response.headers.items() if k.lower() not in _REFS_DROPPED_HEADERS
     }
     if response.status_code == 200:
-        _REFS_LAST_GOOD[key] = (response.content, response_headers)
+        _store_refs_last_good(config, key, response.content, response_headers)
     return _refs_response(response.content, response.status_code, response_headers)
 
 

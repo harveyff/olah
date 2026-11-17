@@ -568,7 +568,7 @@ from fastapi.testclient import TestClient as _TestClient
 _REFS_BODY = b'{"branches":[{"name":"main","ref":"refs/heads/main","targetCommit":"4af51b3542f775b0a8e4b310bfb3f17e01c306c9"}],"tags":[],"converts":[]}'
 
 
-def _refs_client(monkeypatch, handler, *, offline=False):
+def _refs_client(monkeypatch, handler, *, offline=False, repos_path=None):
     calls = []
 
     def recording(request):
@@ -595,6 +595,7 @@ def _refs_client(monkeypatch, handler, *, offline=False):
             offline=offline,
             hf_netloc="huggingface.co",
             hf_url_base=lambda: "https://huggingface.co",
+            repos_path=repos_path,
         )
     )
     return _TestClient(app), calls
@@ -706,3 +707,25 @@ async def test_resolve_requested_commit_asks_upstream_for_branches_and_uncached_
 
     assert offline == [_PINNED]
     assert upstream == ["main", _PINNED, _PINNED.upper()]
+
+
+def test_refs_last_good_answer_survives_a_restart(monkeypatch, tmp_path):
+    state = {"up": True}
+
+    def handler(request):
+        if not state["up"]:
+            raise _httpx.ConnectTimeout("down", request=request)
+        return _httpx.Response(200, content=_REFS_BODY, headers={"content-type": "application/json"})
+
+    client, _ = _refs_client(monkeypatch, handler, repos_path=str(tmp_path))
+    assert client.get("/api/models/unsloth/r/refs", headers={"authorization": "Bearer t"}).status_code == 200
+
+    state["up"] = False
+    # A fresh process starts with nothing in memory.
+    client, _ = _refs_client(monkeypatch, handler, repos_path=str(tmp_path))
+    stale = client.get("/api/models/unsloth/r/refs", headers={"authorization": "Bearer t"})
+    assert stale.status_code == 200
+    assert stale.content == _REFS_BODY
+    assert stale.headers["content-type"] == "application/json"
+    other = client.get("/api/models/unsloth/r/refs", headers={"authorization": "Bearer other"})
+    assert other.status_code == 504, "an answer is only replayed to the same authorization"
