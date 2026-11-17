@@ -6,7 +6,7 @@
 # https://opensource.org/licenses/MIT.
 
 import traceback
-from typing import Annotated, List, Literal, Optional
+from typing import Annotated, Dict, List, Literal, Optional, Tuple
 from urllib.parse import urljoin
 
 import httpx
@@ -18,7 +18,7 @@ from olah.proxy.commits import commits_generator
 from olah.proxy.meta import meta_generator
 from olah.proxy.pathsinfo import pathsinfo_generator
 from olah.proxy.tree import tree_generator
-from olah.server_access import build_repo_ref, ensure_repo_visibility, parse_repo_ref
+from olah.server_access import build_repo_ref, ensure_repo_access, ensure_repo_visibility, parse_repo_ref
 from olah.server_mirror import load_local_mirror_payload
 from olah.server_responses import build_streaming_response
 from olah.server_upstream import get_latest_commit, prepare_revision_generator, resolve_requested_commit
@@ -289,6 +289,73 @@ async def whoami_v2(request: Request):
         status_code=response.status_code,
         headers=response_headers,
     )
+
+
+# The last good /refs answer per repo and authorization, served when the
+# Hub cannot be reached. Without the route llama.cpp's -hf got a 404,
+# could not tell which commit a branch names, and loaded whichever
+# snapshot it found in the local HF cache -- after an upgrade, possibly
+# the previous model.
+_REFS_LAST_GOOD: Dict[str, Tuple[bytes, Dict[str, str]]] = {}
+
+_REFS_DROPPED_HEADERS = ("content-encoding", "content-length", "transfer-encoding", "connection")
+
+
+def _refs_response(content: bytes, status_code: int, headers: Dict[str, str]) -> Response:
+    return Response(content=content, status_code=status_code, headers=headers)
+
+
+async def refs_proxy_common(request: Request, repo_ref) -> Response:
+    access_error = await ensure_repo_access(request.app, repo_ref)
+    if access_error is not None:
+        return access_error
+
+    config = request.app.state.app_settings.config
+    authorization = request.headers.get("authorization", None)
+    key = f"{repo_ref.repo_type}/{repo_ref.org_repo}|{authorization or ''}"
+    last_good = _REFS_LAST_GOOD.get(key)
+    if config.offline:
+        if last_good is not None:
+            return _refs_response(last_good[0], 200, last_good[1])
+        return Response(status_code=504)
+
+    headers = {"host": config.hf_netloc}
+    if authorization:
+        headers["authorization"] = authorization
+    url = urljoin(config.hf_url_base(), f"/api/{repo_ref.repo_type}/{repo_ref.org_repo}/refs")
+    try:
+        async with httpx.AsyncClient() as client:
+            response = await client.get(url, headers=headers, params=dict(request.query_params), timeout=10)
+    except httpx.HTTPError:
+        response = None
+
+    if response is None or response.status_code >= 500:
+        if last_good is not None:
+            _get_logger(request.app).warning(f"Serving the last good refs for {repo_ref.org_repo}: upstream unavailable")
+            return _refs_response(last_good[0], 200, last_good[1])
+        return Response(status_code=504 if response is None else response.status_code)
+
+    response_headers = {
+        k.lower(): v for k, v in response.headers.items() if k.lower() not in _REFS_DROPPED_HEADERS
+    }
+    if response.status_code == 200:
+        _REFS_LAST_GOOD[key] = (response.content, response_headers)
+    return _refs_response(response.content, response.status_code, response_headers)
+
+
+# Registered ahead of the /api/{repo_type}/{org}/{repo} meta routes,
+# which would otherwise read /api/models/gpt2/refs as repo "refs".
+@router.get("/api/{repo_type}/{org}/{repo}/refs")
+async def refs_proxy_expanded(repo_type: str, org: str, repo: str, request: Request):
+    return await refs_proxy_common(request, build_repo_ref(repo_type, org, repo))
+
+
+@router.get("/api/{repo_type}/{org_repo}/refs")
+async def refs_proxy_compact(repo_type: str, org_repo: str, request: Request):
+    repo_ref = parse_repo_ref(repo_type, org_repo)
+    if repo_ref is None:
+        return error_repo_not_found()
+    return await refs_proxy_common(request, repo_ref)
 
 
 @router.head("/api/{repo_type}/{org_repo}")

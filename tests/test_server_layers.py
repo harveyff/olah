@@ -557,3 +557,94 @@ def test_normalize_server_host_accepts_single_host_and_rejects_multiple():
 def test_repo_name_from_cache_path_supports_posix_and_windows_separators():
     assert server_file_routes._repo_name_from_cache_path("/tmp/repos/api/models/org/repo") == "org/repo"
     assert server_file_routes._repo_name_from_cache_path(r"C:\repos\api\models\org\repo") == "org/repo"
+
+
+# --- /refs proxy -----------------------------------------------------------
+
+import httpx as _httpx
+from fastapi import FastAPI as _FastAPI
+from fastapi.testclient import TestClient as _TestClient
+
+_REFS_BODY = b'{"branches":[{"name":"main","ref":"refs/heads/main","targetCommit":"4af51b3542f775b0a8e4b310bfb3f17e01c306c9"}],"tags":[],"converts":[]}'
+
+
+def _refs_client(monkeypatch, handler, *, offline=False):
+    calls = []
+
+    def recording(request):
+        calls.append(request)
+        return handler(request)
+
+    real_client = _httpx.AsyncClient
+
+    class FakeAsyncClient(real_client):
+        def __init__(self, *args, **kwargs):
+            kwargs["transport"] = _httpx.MockTransport(recording)
+            super().__init__(*args, **kwargs)
+
+    async def allow(app, repo):
+        return None
+
+    monkeypatch.setattr(server_api_routes.httpx, "AsyncClient", FakeAsyncClient)
+    monkeypatch.setattr(server_api_routes, "ensure_repo_access", allow)
+    monkeypatch.setattr(server_api_routes, "_REFS_LAST_GOOD", {})
+    app = _FastAPI()
+    app.include_router(server_api_routes.router)
+    app.state.app_settings = SimpleNamespace(
+        config=SimpleNamespace(
+            offline=offline,
+            hf_netloc="huggingface.co",
+            hf_url_base=lambda: "https://huggingface.co",
+        )
+    )
+    return _TestClient(app), calls
+
+
+def test_refs_proxies_upstream_for_org_and_bare_repos(monkeypatch):
+    client, calls = _refs_client(
+        monkeypatch,
+        lambda r: _httpx.Response(200, content=_REFS_BODY, headers={"content-type": "application/json"}),
+    )
+
+    got = client.get("/api/models/unsloth/Qwen3.8-27B-GGUF/refs", headers={"authorization": "Bearer t"})
+    assert got.status_code == 200
+    assert got.content == _REFS_BODY
+    assert str(calls[-1].url) == "https://huggingface.co/api/models/unsloth/Qwen3.8-27B-GGUF/refs"
+    assert calls[-1].headers["authorization"] == "Bearer t"
+
+    bare = client.get("/api/models/gpt2/refs")
+    assert bare.status_code == 200
+    assert str(calls[-1].url) == "https://huggingface.co/api/models/gpt2/refs"
+
+
+def test_refs_serves_last_good_answer_when_upstream_fails(monkeypatch):
+    state = {"up": True}
+
+    def handler(request):
+        if not state["up"]:
+            raise _httpx.ConnectTimeout("down", request=request)
+        return _httpx.Response(200, content=_REFS_BODY, headers={"content-type": "application/json"})
+
+    client, _ = _refs_client(monkeypatch, handler)
+    assert client.get("/api/models/unsloth/r/refs").status_code == 200
+
+    state["up"] = False
+    stale = client.get("/api/models/unsloth/r/refs")
+    assert stale.status_code == 200
+    assert stale.content == _REFS_BODY
+
+    assert client.get("/api/models/unsloth/never-seen/refs").status_code == 504
+    assert client.get("/api/models/unsloth/r/refs", headers={"authorization": "Bearer other"}).status_code == 504
+
+
+def test_refs_passes_upstream_client_errors_through_uncached(monkeypatch):
+    client, _ = _refs_client(monkeypatch, lambda r: _httpx.Response(401, json={"error": "Repository not found"}))
+    got = client.get("/api/models/unsloth/private/refs")
+    assert got.status_code == 401
+    assert server_api_routes._REFS_LAST_GOOD == {}
+
+
+def test_refs_offline_never_asks_upstream(monkeypatch):
+    client, calls = _refs_client(monkeypatch, lambda r: _httpx.Response(200, content=_REFS_BODY), offline=True)
+    assert client.get("/api/models/unsloth/r/refs").status_code == 504
+    assert calls == []
