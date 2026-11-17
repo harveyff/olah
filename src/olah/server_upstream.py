@@ -1,12 +1,20 @@
 from dataclasses import dataclass
 from typing import Callable, Literal, Optional, Tuple
 
+import httpx
 from fastapi.responses import Response
 
 from olah.errors import UpstreamUnavailable, error_repo_not_found, error_revision_not_found
 from olah.proxy.result import ProxyResult
 from olah.server_access import RepoRef
-from olah.utils.repo_utils import check_commit_hf, get_commit_hf, get_commit_hf_offline, get_newest_commit_hf
+from olah.utils.repo_utils import (
+    check_commit_hf,
+    get_commit_hf,
+    get_commit_hf_offline,
+    get_newest_commit_hf,
+    mark_upstream_down,
+    upstream_down,
+)
 
 
 @dataclass(frozen=True)
@@ -78,7 +86,7 @@ async def resolve_requested_commit(
                 authorization=authorization,
             )
         except UpstreamUnavailable:
-            pass
+            mark_upstream_down()
 
     resolved_commit = await get_commit_hf(
         app,
@@ -96,9 +104,15 @@ async def resolve_requested_commit(
 
 
 async def prepare_revision_generator(app, resolved_commit: ResolvedCommit, generator_factory: Callable[[str, bool], object]) -> ProxyResult:
-    if not app.state.app_settings.config.offline and resolved_commit.refresh_cache:
-        refresh_result = await generator_factory(resolved_commit.requested, True)
-        async for _ in refresh_result.body:
-            pass
-        return await generator_factory(resolved_commit.resolved, True)
+    if not app.state.app_settings.config.offline and resolved_commit.refresh_cache and not upstream_down():
+        try:
+            refresh_result = await generator_factory(resolved_commit.requested, True)
+            async for _ in refresh_result.body:
+                pass
+            return await generator_factory(resolved_commit.resolved, True)
+        except (httpx.HTTPError, UpstreamUnavailable):
+            # resolve_requested_commit already settled on a commit, from the
+            # cache if upstream failed there too: answer with that commit's
+            # cached metadata rather than a 504.
+            mark_upstream_down()
     return await generator_factory(resolved_commit.resolved, False)

@@ -12,6 +12,7 @@ import os
 import glob
 import time
 import tenacity
+from contextvars import ContextVar
 from typing import Dict, Literal, Optional, Tuple, Union
 import json
 from urllib.parse import urljoin
@@ -20,6 +21,21 @@ from olah.constants import WORKER_API_TIMEOUT
 from olah.errors import UpstreamUnavailable
 from olah.utils.cache_utils import read_cache_request
 from olah.utils.http_utils import create_api_client, is_transient_upstream_error
+
+
+# Set once a request finds upstream unavailable and falls back to the cache,
+# so the rest of that request reads the cache instead of waiting out the
+# same timeout again. Each request runs in its own task, whose context
+# starts without it.
+_UPSTREAM_DOWN: ContextVar[bool] = ContextVar("olah_upstream_down", default=False)
+
+
+def mark_upstream_down() -> None:
+    _UPSTREAM_DOWN.set(True)
+
+
+def upstream_down() -> bool:
+    return _UPSTREAM_DOWN.get()
 
 
 _CHECK_COMMIT_CACHE: Dict[Tuple[str, str, str, str], Tuple[bool, float]] = {}
@@ -151,6 +167,8 @@ async def check_commit_hf(
         result, expires_at = cached
         if now < expires_at:
             return result
+    if upstream_down():
+        raise UpstreamUnavailable(f"{org_repo}: upstream already unavailable for this request")
 
     inflight = _CHECK_COMMIT_INFLIGHT.get(key)
     if inflight is not None:
@@ -368,6 +386,11 @@ async def get_newest_commit_hf(
     )
     if app.state.app_settings.config.offline:
         return await get_newest_commit_hf_offline(app, repo_type, org, repo)
+    if upstream_down():
+        cached = await get_newest_commit_hf_offline(app, repo_type, org, repo)
+        if cached is None:
+            raise UpstreamUnavailable(f"{org_repo}: upstream already unavailable for this request")
+        return cached
     upstream_error: Optional[str] = None
     try:
         async with httpx.AsyncClient() as client:
@@ -492,6 +515,11 @@ async def get_commit_hf(
         sha, expires_at = cached
         if now < expires_at:
             return sha
+    if upstream_down():
+        sha = await get_commit_hf_offline(app, repo_type, org, repo, commit)
+        if sha is None:
+            raise UpstreamUnavailable(f"revision {commit}: upstream already unavailable for this request")
+        return sha
 
     inflight = _GET_COMMIT_INFLIGHT.get(key)
     if inflight is not None:

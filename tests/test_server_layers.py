@@ -52,6 +52,7 @@ if "fastapi_utils.tasks" not in sys.modules:
 from olah import errors, server_access, server_mirror, server_responses, server_upstream
 from olah import server_api_routes, server_file_routes
 from olah.utils import logging as olah_logging
+from olah.utils import repo_utils
 from olah.proxy.result import ProxyResult, single_chunk_body
 
 
@@ -754,6 +755,74 @@ def test_revision_answers_504_when_upstream_cannot_confirm_the_repo(monkeypatch)
 
     assert got.status_code == 504
     assert got.headers["x-error-code"] == "ProxyTimeout"
+
+
+def _stale_client(monkeypatch, tmp_path, check_commit_hf, served):
+    """A client whose metadata comes from a fake cache, recording what each step asked."""
+    client = _visibility_client(monkeypatch, check_commit_hf)
+    client.app.state.app_settings.config.repos_path = str(tmp_path)
+
+    async def cached_commit(app, repo_type, org, repo, commit, authorization=None):
+        served.append(("commit", commit, repo_utils.upstream_down()))
+        return _PINNED
+
+    async def meta(app, repo_type, org, repo, commit, override_cache, method, authorization):
+        served.append(("meta", commit, override_cache))
+        return ProxyResult(status_code=200, headers={"content-type": "application/json"},
+                           body=single_chunk_body(b'{"sha":"%s"}' % _PINNED.encode()))
+
+    async def visible_once(*args, **kwargs):
+        return True
+
+    monkeypatch.setattr(server_upstream, "get_commit_hf", cached_commit)
+    monkeypatch.setattr(server_upstream, "check_commit_hf", visible_once)
+    monkeypatch.setattr(server_api_routes, "meta_generator", meta)
+    return client
+
+
+def test_revision_serves_the_cache_while_upstream_is_down_for_a_repo_seen_before(monkeypatch, tmp_path):
+    state = {"up": True}
+
+    async def check(*args, **kwargs):
+        if not state["up"]:
+            raise errors.UpstreamUnavailable("https://huggingface.co/api/models/unsloth/r")
+        return True
+
+    served = []
+    client = _stale_client(monkeypatch, tmp_path, check, served)
+    assert client.get("/api/models/unsloth/r/revision/main").status_code == 200
+
+    state["up"] = False
+    served.clear()
+    got = client.get("/api/models/unsloth/r/revision/main")
+
+    assert got.status_code == 200
+    assert got.json() == {"sha": _PINNED}
+    assert served == [("commit", "main", True), ("meta", _PINNED, False)], (
+        "once upstream is found down, the request neither asks it again nor refreshes main"
+    )
+
+    other = client.get("/api/models/unsloth/r/revision/main", headers={"authorization": "Bearer other"})
+    assert other.status_code == 504, "the cache is only served to an authorization upstream confirmed"
+    assert client.get("/api/models/unsloth/never-seen/revision/main").status_code == 504
+
+
+@pytest.mark.asyncio
+async def test_prepare_revision_generator_serves_the_cached_commit_when_the_refresh_fails():
+    calls = []
+
+    async def factory(commit, override_cache):
+        calls.append((commit, override_cache))
+        if override_cache:
+            raise _httpx.ConnectTimeout("slow tls")
+        return ProxyResult(status_code=200, headers={}, body=single_chunk_body(b"cached"))
+
+    resolved = server_upstream.ResolvedCommit(requested="main", resolved=_PINNED)
+    result = await server_upstream.prepare_revision_generator(_make_app(), resolved, factory)
+
+    assert result.status_code == 200
+    assert calls == [("main", True), (_PINNED, False)]
+    assert repo_utils.upstream_down()
 
 
 def test_revision_still_answers_401_when_upstream_says_the_repo_is_missing(monkeypatch):

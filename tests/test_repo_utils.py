@@ -245,6 +245,33 @@ def test_get_commit_hf_serves_the_cache_when_upstream_fails(monkeypatch, tmp_pat
     assert asyncio.run(repo_utils.get_commit_hf(app, "models", "team", "demo", "main")) == "cached-sha"
 
 
+def test_get_commit_hf_reads_only_the_cache_once_the_request_found_upstream_down(monkeypatch, tmp_path):
+    app = _make_app(tmp_path, offline=False)
+    _fresh_commit_caches()
+    save_path = tmp_path / "api" / "models" / "team" / "demo" / "revision" / "main" / "meta_get.json"
+    save_path.parent.mkdir(parents=True)
+    asyncio.run(
+        cache_utils.write_cache_request(
+            str(save_path),
+            status_code=200,
+            headers={"content-type": "application/json"},
+            content=json.dumps({"sha": "cached-sha"}).encode("utf-8"),
+        )
+    )
+    calls = []
+    monkeypatch.setattr(repo_utils, "create_api_client", lambda: _UpstreamClient(200, calls))
+
+    async def in_a_request_that_found_upstream_down(commit):
+        repo_utils.mark_upstream_down()
+        return await repo_utils.get_commit_hf(app, "models", "team", "demo", commit)
+
+    assert asyncio.run(in_a_request_that_found_upstream_down("main")) == "cached-sha"
+    with pytest.raises(UpstreamUnavailable):
+        asyncio.run(in_a_request_that_found_upstream_down("never-cached"))
+    assert calls == []
+    assert not repo_utils.upstream_down(), "the flag stays inside the request that set it"
+
+
 def test_get_commit_hf_returns_none_when_upstream_says_no(monkeypatch, tmp_path):
     app = _make_app(tmp_path, offline=False)
     _fresh_commit_caches()
