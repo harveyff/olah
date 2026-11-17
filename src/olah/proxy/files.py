@@ -24,7 +24,7 @@ from olah.constants import (
     OLAH_REMOTE_RETRY_MAX,
 )
 from olah.cache.olah_cache import OlahCache
-from olah.cache.integrity import lfs_sha256_from_pathsinfo, verify_cache_sha256
+from olah.cache.integrity import lfs_sha256_from_pathsinfo, schedule_cache_sha256_verify
 from olah.errors import error_entry_not_found, error_proxy_invalid_data, error_proxy_timeout
 from olah.proxy.pathsinfo import pathsinfo_generator
 from olah.utils.cache_utils import read_cache_request, write_cache_request
@@ -552,12 +552,9 @@ async def _file_chunk_get(
             allow_cache
             and expected_lfs_sha256
             and OLAH_CACHE_SHA256_VERIFY
+            and cache_file.is_complete()
         ):
-            await verify_cache_sha256(
-                cache_file,
-                expected_lfs_sha256,
-                save_path=save_path,
-            )
+            schedule_cache_sha256_verify(save_path, expected_lfs_sha256)
     finally:
         cache_file.close()
 

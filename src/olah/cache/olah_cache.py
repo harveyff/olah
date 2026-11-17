@@ -341,7 +341,9 @@ class OlahCache(object):
             if raw_block is None:
                 raise Exception(f"Cache block {block_index} could not be read.")
             expected_len = self._expected_decompressed_len(block_index)
-            digest.update(raw_block[:expected_len])
+            # hashlib releases the GIL on large buffers, so a worker thread
+            # keeps a multi-GB hash from stalling every other request.
+            await asyncio.to_thread(digest.update, memoryview(raw_block)[:expected_len])
         return digest.hexdigest()
 
     def has_block(self, block_index: int) -> bool:
