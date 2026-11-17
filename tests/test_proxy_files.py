@@ -776,3 +776,94 @@ async def test_file_chunk_get_persists_single_block_files(tmp_path):
     block_path = save_path / "blocks" / "block_00000000.bin"
     assert block_path.exists()
     assert block_path.stat().st_size > 0
+
+
+_SHA = "4af51b3542f775b0a8e4b310bfb3f17e01c306c9"
+
+
+def _size_pathsinfo(size):
+    async def fake_pathsinfo_generator(*args, **kwargs):
+        return ProxyResult(
+            status_code=200,
+            headers={"content-type": "application/json"},
+            body=single_chunk_body(json.dumps([{"size": size}])),
+        )
+
+    return fake_pathsinfo_generator
+
+
+async def _head(tmp_path, commit, allow_cache=True):
+    result = await proxy_files._file_realtime_stream(
+        app=_make_app(tmp_path),
+        repo_type="models",
+        org="team",
+        repo="demo",
+        file_path="sub/file.bin",
+        save_path=str(tmp_path / "save"),
+        head_path=str(tmp_path / "heads" / commit / "sub" / "file.bin"),
+        url=f"https://huggingface.co/team/demo/resolve/{commit}/sub/file.bin",
+        request=_make_request("HEAD"),
+        method="HEAD",
+        allow_cache=allow_cache,
+        commit=commit,
+    )
+    return result.status_code, result.headers
+
+
+async def _no_head_body(**kwargs):
+    if False:
+        yield b""
+
+
+@pytest.mark.asyncio
+async def test_head_at_a_commit_asks_upstream_for_the_etag_once(monkeypatch, tmp_path):
+    calls = []
+
+    async def fake_resource_etag(hf_url, authorization=None, offline=False):
+        calls.append(hf_url)
+        return '"etag-once"' if len(calls) == 1 else None
+
+    monkeypatch.setattr(proxy_files, "pathsinfo_generator", _size_pathsinfo(3))
+    monkeypatch.setattr(proxy_files, "_resource_etag", fake_resource_etag)
+    monkeypatch.setattr(proxy_files, "_file_chunk_head", _no_head_body)
+
+    for _ in range(2):
+        status, headers = await _head(tmp_path, _SHA)
+        assert status == 200
+        assert headers["etag"] == '"etag-once"'
+        assert headers["x-repo-commit"] == _SHA
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_head_without_a_cached_etag_still_fails_when_upstream_does(monkeypatch, tmp_path):
+    async def unreachable(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(proxy_files, "pathsinfo_generator", _size_pathsinfo(3))
+    monkeypatch.setattr(proxy_files, "_resource_etag", unreachable)
+
+    status, headers = await _head(tmp_path, _SHA)
+    assert status == 504
+    assert headers["x-error-code"] == "ProxyTimeout"
+    assert not (tmp_path / "heads" / _SHA / "sub" / "file.bin").exists()
+
+
+@pytest.mark.asyncio
+async def test_head_etag_is_not_cached_for_a_branch_or_when_caching_is_off(monkeypatch, tmp_path):
+    calls = []
+
+    async def fake_resource_etag(hf_url, authorization=None, offline=False):
+        calls.append(hf_url)
+        return '"etag-live"'
+
+    monkeypatch.setattr(proxy_files, "pathsinfo_generator", _size_pathsinfo(3))
+    monkeypatch.setattr(proxy_files, "_resource_etag", fake_resource_etag)
+    monkeypatch.setattr(proxy_files, "_file_chunk_head", _no_head_body)
+
+    await _head(tmp_path, "main")
+    await _head(tmp_path, "main")
+    await _head(tmp_path, _SHA, allow_cache=False)
+    await _head(tmp_path, _SHA, allow_cache=False)
+    assert len(calls) == 4
+    assert not any(tmp_path.rglob("file.bin"))

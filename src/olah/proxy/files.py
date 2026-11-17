@@ -680,6 +680,59 @@ async def _resource_etag(hf_url: str, authorization: Optional[str]=None, offline
     return ret_etag
 
 
+def _is_commit_sha(commit: Optional[str]) -> bool:
+    return commit is not None and len(commit) == 40 and all(c in "0123456789abcdef" for c in commit)
+
+
+def _read_cached_etag(head_path: str) -> Optional[str]:
+    try:
+        with open(head_path, "r", encoding="utf-8") as f:
+            etag = json.load(f).get("etag")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return etag if isinstance(etag, str) and etag else None
+
+
+def _write_cached_etag(head_path: str, etag: str) -> None:
+    tmp_path = f"{head_path}.{os.getpid()}.tmp"
+    try:
+        make_dirs(head_path)
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump({"etag": etag}, f)
+        os.replace(tmp_path, head_path)
+    except OSError as exc:
+        logger.warning("Could not cache etag at %s: %s", head_path, exc)
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+
+
+async def _file_etag(
+    head_path: str,
+    commit: Optional[str],
+    allow_cache: bool,
+    hf_url: str,
+    authorization: Optional[str],
+    offline: bool,
+) -> Optional[str]:
+    """ETag for a file at a commit, asked upstream once per commit sha.
+
+    A sha names fixed content, so a cached answer never goes stale, and a
+    file the cache already holds keeps answering HEAD while the Hub is
+    unreachable instead of failing with 504.
+    """
+    pinned = _is_commit_sha(commit)
+    if pinned:
+        cached = _read_cached_etag(head_path)
+        if cached is not None:
+            return cached
+    etag = await _resource_etag(hf_url=hf_url, authorization=authorization, offline=offline)
+    if etag is not None and pinned and allow_cache and not offline:
+        _write_cached_etag(head_path, etag)
+    return etag
+
+
 async def _remote_file_metadata(
     app,
     hf_url: str,
@@ -802,7 +855,10 @@ async def _file_realtime_stream(
         file_size = pathinfo["size"]
         if OLAH_CACHE_SHA256_VERIFY:
             expected_lfs_sha256 = lfs_sha256_from_pathsinfo(pathinfo)
-        etag = await _resource_etag(
+        etag = await _file_etag(
+            head_path=head_path,
+            commit=commit,
+            allow_cache=allow_cache,
             hf_url=hf_url,
             authorization=authorization,
             offline=app.state.app_settings.config.offline,
