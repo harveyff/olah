@@ -4,7 +4,9 @@ import json
 from types import SimpleNamespace
 
 import httpx
+import pytest
 
+from olah.errors import UpstreamUnavailable
 from olah.utils import cache_utils, repo_utils
 
 
@@ -148,26 +150,107 @@ def test_get_newest_commit_hf_falls_back_to_offline_on_connect_error(monkeypatch
     assert commit == "offline-sha"
 
 
-def test_check_commit_hf_returns_false_when_upstream_request_fails(monkeypatch, tmp_path):
-    app = _make_app(tmp_path, offline=False)
+class _UpstreamClient:
+    """Answers every request with `outcome`: a status code, or an exception to raise."""
+
+    def __init__(self, outcome, calls=None):
+        self.outcome = outcome
+        self.calls = calls if calls is not None else []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
+    async def _answer(self, *args, **kwargs):
+        self.calls.append(args)
+        if isinstance(self.outcome, BaseException):
+            raise self.outcome
+        return SimpleNamespace(status_code=self.outcome, text=json.dumps({"sha": "upstream-sha"}))
+
+    request = _answer
+    get = _answer
+
+
+def _fresh_commit_caches():
     repo_utils._CHECK_COMMIT_CACHE.clear()
     repo_utils._CHECK_COMMIT_INFLIGHT.clear()
+    repo_utils._GET_COMMIT_CACHE.clear()
+    repo_utils._GET_COMMIT_INFLIGHT.clear()
 
-    class FakeAsyncClient:
-        async def __aenter__(self):
-            return self
 
-        async def __aexit__(self, exc_type, exc, tb):
-            return False
+@pytest.mark.parametrize("outcome", [httpx.ConnectError("offline"), httpx.ConnectTimeout("slow tls"), 503, 429])
+def test_check_commit_hf_reports_an_unanswered_upstream_as_unavailable(monkeypatch, tmp_path, outcome):
+    app = _make_app(tmp_path, offline=False)
+    _fresh_commit_caches()
+    calls = []
+    monkeypatch.setattr(repo_utils, "create_api_client", lambda: _UpstreamClient(outcome, calls))
 
-        async def request(self, *args, **kwargs):
-            raise httpx.ConnectError("offline")
+    with pytest.raises(UpstreamUnavailable):
+        asyncio.run(repo_utils.check_commit_hf(app, "models", "team", "demo", commit="main"))
+    assert len(calls) == 1, "an unavailable upstream is not asked again within one check"
+    assert repo_utils._CHECK_COMMIT_CACHE == {}
 
-    monkeypatch.setattr(repo_utils, "create_api_client", lambda: FakeAsyncClient())
 
-    ok = asyncio.run(repo_utils.check_commit_hf(app, "models", "team", "demo", commit="main"))
+@pytest.mark.parametrize("status", [401, 404])
+def test_check_commit_hf_returns_false_when_upstream_says_no(monkeypatch, tmp_path, status):
+    app = _make_app(tmp_path, offline=False)
+    _fresh_commit_caches()
+    monkeypatch.setattr(repo_utils, "create_api_client", lambda: _UpstreamClient(status))
 
-    assert ok is False
+    assert asyncio.run(repo_utils.check_commit_hf(app, "models", "team", "demo", commit="main")) is False
+
+
+def test_get_newest_commit_hf_raises_when_upstream_fails_and_nothing_is_cached(monkeypatch, tmp_path):
+    app = _make_app(tmp_path, offline=False)
+    monkeypatch.setattr(repo_utils.httpx, "AsyncClient", lambda: _UpstreamClient(httpx.ConnectTimeout("slow tls")))
+
+    with pytest.raises(UpstreamUnavailable):
+        asyncio.run(repo_utils.get_newest_commit_hf(app, "models", "team", "demo"))
+
+
+def test_get_newest_commit_hf_returns_none_when_upstream_says_no(monkeypatch, tmp_path):
+    app = _make_app(tmp_path, offline=False)
+    monkeypatch.setattr(repo_utils.httpx, "AsyncClient", lambda: _UpstreamClient(404))
+
+    assert asyncio.run(repo_utils.get_newest_commit_hf(app, "models", "team", "demo")) is None
+
+
+def test_get_commit_hf_raises_when_upstream_fails_and_nothing_is_cached(monkeypatch, tmp_path):
+    app = _make_app(tmp_path, offline=False)
+    _fresh_commit_caches()
+    monkeypatch.setattr(repo_utils, "create_api_client", lambda: _UpstreamClient(503))
+
+    with pytest.raises(UpstreamUnavailable):
+        asyncio.run(repo_utils.get_commit_hf(app, "models", "team", "demo", "main"))
+    assert repo_utils._GET_COMMIT_CACHE == {}
+
+
+def test_get_commit_hf_serves_the_cache_when_upstream_fails(monkeypatch, tmp_path):
+    app = _make_app(tmp_path, offline=False)
+    _fresh_commit_caches()
+    save_path = tmp_path / "api" / "models" / "team" / "demo" / "revision" / "main" / "meta_get.json"
+    save_path.parent.mkdir(parents=True)
+    asyncio.run(
+        cache_utils.write_cache_request(
+            str(save_path),
+            status_code=200,
+            headers={"content-type": "application/json"},
+            content=json.dumps({"sha": "cached-sha"}).encode("utf-8"),
+        )
+    )
+    monkeypatch.setattr(repo_utils, "create_api_client", lambda: _UpstreamClient(503))
+
+    assert asyncio.run(repo_utils.get_commit_hf(app, "models", "team", "demo", "main")) == "cached-sha"
+
+
+def test_get_commit_hf_returns_none_when_upstream_says_no(monkeypatch, tmp_path):
+    app = _make_app(tmp_path, offline=False)
+    _fresh_commit_caches()
+    monkeypatch.setattr(repo_utils, "create_api_client", lambda: _UpstreamClient(404))
+
+    assert asyncio.run(repo_utils.get_commit_hf(app, "models", "team", "demo", "main")) is None
 
 
 def test_check_commit_hf_coalesces_concurrent_calls(monkeypatch, tmp_path):

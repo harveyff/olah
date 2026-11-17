@@ -729,3 +729,38 @@ def test_refs_last_good_answer_survives_a_restart(monkeypatch, tmp_path):
     assert stale.headers["content-type"] == "application/json"
     other = client.get("/api/models/unsloth/r/refs", headers={"authorization": "Bearer other"})
     assert other.status_code == 504, "an answer is only replayed to the same authorization"
+
+
+def _visibility_client(monkeypatch, check_commit_hf):
+    from olah import server
+
+    async def allow(*args, **kwargs):
+        return True
+
+    monkeypatch.setattr(server_access, "check_proxy_rules_hf", allow)
+    monkeypatch.setattr(server_access, "check_commit_hf", check_commit_hf)
+    app = _FastAPI()
+    app.include_router(server_api_routes.router)
+    app.add_exception_handler(errors.UpstreamUnavailable, server.upstream_unavailable_handler)
+    app.state.app_settings = SimpleNamespace(config=SimpleNamespace(offline=False, mirrors_path=[]))
+    return _TestClient(app)
+
+
+def test_revision_answers_504_when_upstream_cannot_confirm_the_repo(monkeypatch):
+    async def unavailable(*args, **kwargs):
+        raise errors.UpstreamUnavailable("https://huggingface.co/api/models/unsloth/r")
+
+    got = _visibility_client(monkeypatch, unavailable).get("/api/models/unsloth/r/revision/main")
+
+    assert got.status_code == 504
+    assert got.headers["x-error-code"] == "ProxyTimeout"
+
+
+def test_revision_still_answers_401_when_upstream_says_the_repo_is_missing(monkeypatch):
+    async def missing(*args, **kwargs):
+        return False
+
+    got = _visibility_client(monkeypatch, missing).get("/api/models/unsloth/r/revision/main")
+
+    assert got.status_code == 401
+    assert got.headers["x-error-code"] == "RepoNotFound"

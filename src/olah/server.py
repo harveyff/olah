@@ -20,7 +20,7 @@ from fastapi_utils.tasks import repeat_every
 
 from olah.configs import OlahConfig
 from olah.constants import OLAH_CODE_DIR
-from olah.errors import error_page_not_found
+from olah.errors import UpstreamUnavailable, error_page_not_found, error_proxy_timeout
 from olah.server_routes import (
     cdn_proxy_common,
     commits_proxy_common,
@@ -181,6 +181,13 @@ class AppSettings(BaseSettings):
 @app.exception_handler(404)
 async def custom_404_handler(_, __):
     return error_page_not_found()
+
+
+@app.exception_handler(UpstreamUnavailable)
+async def upstream_unavailable_handler(_, exc: UpstreamUnavailable):
+    if app.state.logger is not None:
+        app.state.logger.warning(f"Upstream unavailable, answering 504: {exc} ({exc.__cause__!r})")
+    return error_proxy_timeout()
 
 
 def init():

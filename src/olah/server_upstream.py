@@ -3,7 +3,7 @@ from typing import Callable, Literal, Optional, Tuple
 
 from fastapi.responses import Response
 
-from olah.errors import error_repo_not_found, error_revision_not_found
+from olah.errors import UpstreamUnavailable, error_repo_not_found, error_revision_not_found
 from olah.proxy.result import ProxyResult
 from olah.server_access import RepoRef
 from olah.utils.repo_utils import check_commit_hf, get_commit_hf, get_commit_hf_offline, get_newest_commit_hf
@@ -57,24 +57,28 @@ async def resolve_requested_commit(
             return ResolvedCommit(requested=requested_commit, resolved=cached), None
 
     if not app.state.app_settings.config.offline:
-        # check_commit_hf is best-effort; get_commit_hf below is authoritative.
-        if not repo_visible:
+        # check_commit_hf is best-effort; get_commit_hf below is authoritative
+        # and falls back to the cache when upstream is unavailable.
+        try:
+            if not repo_visible:
+                await check_commit_hf(
+                    app,
+                    repo.repo_type,
+                    repo.org,
+                    repo.repo,
+                    commit=None,
+                    authorization=authorization,
+                )
             await check_commit_hf(
                 app,
                 repo.repo_type,
                 repo.org,
                 repo.repo,
-                commit=None,
+                commit=requested_commit,
                 authorization=authorization,
             )
-        await check_commit_hf(
-            app,
-            repo.repo_type,
-            repo.org,
-            repo.repo,
-            commit=requested_commit,
-            authorization=authorization,
-        )
+        except UpstreamUnavailable:
+            pass
 
     resolved_commit = await get_commit_hf(
         app,

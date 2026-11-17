@@ -17,6 +17,7 @@ import json
 from urllib.parse import urljoin
 import httpx
 from olah.constants import WORKER_API_TIMEOUT
+from olah.errors import UpstreamUnavailable
 from olah.utils.cache_utils import read_cache_request
 from olah.utils.http_utils import create_api_client, is_transient_upstream_error
 
@@ -66,6 +67,12 @@ def _check_commit_cache_ttl(result: bool) -> float:
         return 120.0 if result else 10.0
 
 
+def _upstream_status_unavailable(status_code: int) -> bool:
+    # 401/403/404 answer the question; 429 and 5xx only say upstream could
+    # not, and must not be reported to the client as a missing repo.
+    return status_code == 429 or status_code >= 500
+
+
 async def _check_commit_hf_upstream(
     app,
     repo_type: Optional[Literal["models", "datasets", "spaces"]],
@@ -96,12 +103,18 @@ async def _check_commit_hf_upstream(
                 headers=headers,
             )
             status_code = response.status_code
-    except httpx.HTTPError:
-        return False
+    except httpx.HTTPError as exc:
+        raise UpstreamUnavailable(url) from exc
+    if _upstream_status_unavailable(status_code):
+        raise UpstreamUnavailable(f"{url}: {status_code}")
     return status_code in [200, 307]
 
 
-@tenacity.retry(stop=tenacity.stop_after_attempt(3))
+@tenacity.retry(
+    stop=tenacity.stop_after_attempt(3),
+    retry=tenacity.retry_if_not_exception_type(UpstreamUnavailable),
+    reraise=True,
+)
 async def _check_commit_hf_with_retry(
     app,
     repo_type: Optional[Literal["models", "datasets", "spaces"]],
@@ -345,6 +358,9 @@ async def get_newest_commit_hf(
     Returns:
         The newest commit hash as a string, or None if it cannot be obtained.
 
+    Raises:
+        UpstreamUnavailable: upstream could not answer and nothing is cached.
+
     """
     org_repo = get_org_repo(org, repo)
     url = urljoin(
@@ -352,18 +368,25 @@ async def get_newest_commit_hf(
     )
     if app.state.app_settings.config.offline:
         return await get_newest_commit_hf_offline(app, repo_type, org, repo)
+    upstream_error: Optional[str] = None
     try:
         async with httpx.AsyncClient() as client:
             headers = {}
             if authorization is not None:
                 headers["authorization"] = authorization
             response = await client.get(url, headers=headers, timeout=WORKER_API_TIMEOUT, follow_redirects=True)
-            if response.status_code not in [200, 307]:
-                return await get_newest_commit_hf_offline(app, repo_type, org, repo)
-            obj = json.loads(response.text)
-        return obj.get("sha", None)
-    except (httpx.HTTPError, ValueError, OSError):
-        return await get_newest_commit_hf_offline(app, repo_type, org, repo)
+            if response.status_code in [200, 307]:
+                return json.loads(response.text).get("sha", None)
+            if _upstream_status_unavailable(response.status_code):
+                upstream_error = f"{url}: {response.status_code}"
+    except httpx.HTTPError as exc:
+        upstream_error = f"{url}: {exc!r}"
+    except (ValueError, OSError):
+        pass
+    cached = await get_newest_commit_hf_offline(app, repo_type, org, repo)
+    if cached is None and upstream_error is not None:
+        raise UpstreamUnavailable(upstream_error)
+    return cached
 
 
 async def _get_commit_hf_upstream(
@@ -384,6 +407,8 @@ async def _get_commit_hf_upstream(
         headers["authorization"] = authorization
     async with create_api_client() as client:
         response = await client.get(url, headers=headers, follow_redirects=True)
+        if _upstream_status_unavailable(response.status_code):
+            raise UpstreamUnavailable(f"{url}: {response.status_code}")
         if response.status_code not in [200, 307]:
             return None
         obj = json.loads(response.text)
@@ -474,6 +499,7 @@ async def get_commit_hf(
 
     async def _run() -> Optional[str]:
         try:
+            upstream_error: Optional[BaseException] = None
             try:
                 sha = await _get_commit_hf_upstream_with_retry(
                     app,
@@ -483,10 +509,15 @@ async def get_commit_hf(
                     commit=commit,
                     authorization=authorization,
                 )
-            except (httpx.HTTPError, ValueError, OSError):
+            except (httpx.HTTPError, UpstreamUnavailable) as exc:
+                upstream_error = exc
+                sha = None
+            except (ValueError, OSError):
                 sha = None
             if sha is None:
                 sha = await get_commit_hf_offline(app, repo_type, org, repo, commit)
+            if sha is None and upstream_error is not None:
+                raise UpstreamUnavailable(f"revision {commit}") from upstream_error
             if sha is not None:
                 _GET_COMMIT_CACHE[key] = (
                     sha,

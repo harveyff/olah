@@ -9,6 +9,11 @@ from fastapi import Response
 from fastapi.responses import JSONResponse
 
 
+class UpstreamUnavailable(Exception):
+    """Upstream timed out, refused, or answered 429/5xx, so whether the repo
+    or revision exists is unknown. Served as error_proxy_timeout (504)."""
+
+
 def error_repo_not_found() -> JSONResponse:
     return JSONResponse(
         content={"error": "Repository not found"},
