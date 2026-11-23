@@ -1,6 +1,7 @@
 # coding=utf-8
 import gzip
-from typing import Dict, Mapping, Optional, Tuple
+import json
+from typing import Any, Dict, Mapping, Optional, Tuple
 
 
 def build_upstream_api_headers(authorization: Optional[str]) -> Dict[str, str]:
@@ -34,3 +35,30 @@ def normalize_api_response(
         out_headers.pop("content-encoding", None)
         out_headers["content-length"] = str(len(content))
     return content, out_headers
+
+
+def drop_xet_hashes(entries: Any) -> bool:
+    """Remove xetHash from tree / paths-info entries in place; True if any was removed.
+
+    huggingface_hub >= 1.x downloads a file listed with a xetHash over Xet,
+    asking {endpoint}/api/.../xet-read-token first. The mirror has no such
+    route and its bytes are cached for /resolve, so clients must not see it.
+    """
+    dropped = False
+    if isinstance(entries, list):
+        for entry in entries:
+            if isinstance(entry, dict) and entry.pop("xetHash", None) is not None:
+                dropped = True
+    return dropped
+
+
+def without_xet_hashes(content: bytes, headers: Dict[str, str]) -> Tuple[bytes, Dict[str, str]]:
+    try:
+        entries = json.loads(content)
+    except (ValueError, UnicodeDecodeError):
+        return content, headers
+    if not drop_xet_hashes(entries):
+        return content, headers
+    content = json.dumps(entries, ensure_ascii=True).encode("utf-8")
+    headers = {**headers, "content-length": str(len(content))}
+    return content, headers

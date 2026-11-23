@@ -15,6 +15,7 @@ import httpx
 from olah.constants import CHUNK_SIZE, WORKER_API_TIMEOUT
 
 from olah.errors import error_proxy_invalid_data
+from olah.utils.api_proxy_utils import drop_xet_hashes
 from olah.utils.cache_utils import read_cache_request, write_cache_request
 from olah.utils.rule_utils import check_cache_rules_hf
 from olah.utils.repo_utils import get_org_repo
@@ -126,6 +127,7 @@ async def pathsinfo_generator(
             )
         final_content.extend(content_json)
 
+    drop_xet_hashes(final_content)
     return ProxyResult(
         status_code=200,
         headers={"content-type": "application/json"},

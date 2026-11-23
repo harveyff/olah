@@ -14,7 +14,7 @@ from fastapi import FastAPI
 
 from olah.constants import WORKER_API_TIMEOUT
 
-from olah.utils.api_proxy_utils import build_upstream_api_headers, normalize_api_response
+from olah.utils.api_proxy_utils import build_upstream_api_headers, normalize_api_response, without_xet_hashes
 from olah.utils.cache_utils import read_cache_request, write_cache_request
 from olah.utils.rule_utils import check_cache_rules_hf
 from olah.utils.repo_utils import get_org_repo
@@ -40,6 +40,8 @@ def build_hf_tree_url(
 async def _tree_cache_generator(save_path: str) -> ProxyResult:
     cache_rq = await read_cache_request(save_path)
     content, headers = normalize_api_response(cache_rq["content"], cache_rq["headers"])
+    if cache_rq["status_code"] == 200:
+        content, headers = without_xet_hashes(content, headers)
     return ProxyResult(
         status_code=cache_rq["status_code"],
         headers=headers,
@@ -72,9 +74,12 @@ async def _tree_proxy_generator(
             content = await response.aread()
 
     content, response_headers = normalize_api_response(content, response_headers)
+    served, served_headers = content, response_headers
+    if response_status_code == 200:
+        served, served_headers = without_xet_hashes(content, response_headers)
 
     async def body_iter() -> AsyncIterator[bytes]:
-        yield content
+        yield served
         if allow_cache and response_status_code == 200:
             make_dirs(save_path)
             await write_cache_request(
@@ -83,7 +88,7 @@ async def _tree_proxy_generator(
 
     return ProxyResult(
         status_code=response_status_code,
-        headers=response_headers,
+        headers=served_headers,
         body=body_iter(),
     )
 

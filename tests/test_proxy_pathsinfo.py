@@ -108,6 +108,35 @@ async def test_pathsinfo_generator_prefers_cache_and_aggregates_valid_list_paylo
 
 
 @pytest.mark.asyncio
+async def test_pathsinfo_generator_hides_xet_hashes_so_clients_download_through_resolve(monkeypatch, tmp_path):
+    async def fake_check_cache_rules_hf(*args, **kwargs):
+        return True
+
+    async def fake_pathsinfo_proxy(*args, **kwargs):
+        entry = {"path": "model.onnx", "size": 9, "xetHash": "ab" * 32, "lfs": {"oid": "cd" * 32, "size": 9}}
+        return 200, {"content-type": "application/json"}, json.dumps([entry]).encode()
+
+    monkeypatch.setattr(pathsinfo, "check_cache_rules_hf", fake_check_cache_rules_hf)
+    monkeypatch.setattr(pathsinfo, "_pathsinfo_proxy", fake_pathsinfo_proxy)
+
+    result = await pathsinfo.pathsinfo_generator(
+        app=_make_app(tmp_path),
+        repo_type="models",
+        org="team",
+        repo="demo",
+        commit="main",
+        paths=["model.onnx"],
+        override_cache=False,
+        method="post",
+        authorization=None,
+    )
+    body = [chunk async for chunk in result.body]
+    content = json.loads(body[0])
+
+    assert content == [{"path": "model.onnx", "size": 9, "lfs": {"oid": "cd" * 32, "size": 9}}]
+
+
+@pytest.mark.asyncio
 async def test_pathsinfo_generator_propagates_first_non_200_response(monkeypatch, tmp_path):
     app = _make_app(tmp_path)
 
