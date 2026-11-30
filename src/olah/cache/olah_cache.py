@@ -35,6 +35,7 @@ MAX_BLOCK_NUM = 8192
 DEFAULT_COMPRESSION_ALGO = 1
 GZIP_MAGIC = b"\x1f\x8b"
 STALE_TMP_MAX_AGE_SEC = 3600
+_LOCK_NB = getattr(portalocker, "LOCK_NB", 0)
 """
 0: no compression
 1: gzip
@@ -169,7 +170,7 @@ class OlahCache(object):
             if not os.path.isdir(path):
                 raise Exception("The cache path shall be a folder instead of a file.")
             with self._header_lock:
-                with portalocker.Lock(self._meta_path, "rb", timeout=60, flags=portalocker.LOCK_SH) as f:
+                with portalocker.Lock(self._meta_path, "rb", timeout=60, flags=portalocker.LOCK_SH | _LOCK_NB) as f:
                     f.seek(0)
                     self.header = OlahCacheHeader.read(f)
             self._cleanup_stale_tmp_files()
@@ -179,7 +180,7 @@ class OlahCache(object):
             self._cleanup_stale_tmp_files()
             with self._header_lock:
                 # Create new file
-                with portalocker.Lock(self._meta_path, "wb", timeout=60, flags=portalocker.LOCK_EX) as f:
+                with portalocker.Lock(self._meta_path, "wb", timeout=60, flags=portalocker.LOCK_EX | _LOCK_NB) as f:
                     f.seek(0)
                     self.header = OlahCacheHeader(
                         version=CURRENT_OLAH_CACHE_VERSION,
@@ -235,7 +236,9 @@ class OlahCache(object):
         if self.path is None:
             raise Exception("The path of cache file is None")
         with self._header_lock:
-            with portalocker.Lock(self._meta_path, "rb+", flags=portalocker.LOCK_EX) as f:
+            with portalocker.Lock(
+                self._meta_path, "rb+", timeout=60, flags=portalocker.LOCK_EX | _LOCK_NB
+            ) as f:
                 f.seek(0)
                 self.header.write(f)
 
@@ -361,7 +364,7 @@ class OlahCache(object):
         block_path = self._block_path(block_index)
         lock_path = block_path + ".write.lock"
         try:
-            with portalocker.Lock(lock_path, "w", timeout=10, flags=portalocker.LOCK_EX):
+            with portalocker.Lock(lock_path, "w", timeout=10, flags=portalocker.LOCK_EX | _LOCK_NB):
                 if os.path.exists(block_path):
                     os.remove(block_path)
                     logger.warning(
@@ -397,9 +400,13 @@ class OlahCache(object):
         
         block_path = self._block_path(block_index)
 
-        with portalocker.Lock(block_path, "rb", timeout=60, flags=portalocker.LOCK_SH):
-            async with aiofiles.open(block_path, mode="rb") as f:
-                raw_block = await f.read()
+        def _read_block_sync() -> bytes:
+            with portalocker.Lock(
+                block_path, "rb", timeout=60, flags=portalocker.LOCK_SH | _LOCK_NB
+            ) as f:
+                return f.read()
+
+        raw_block = await fastapi.concurrency.run_in_threadpool(_read_block_sync)
 
         if (
             self.header.compression_algo == 1
@@ -490,35 +497,39 @@ class OlahCache(object):
         block_dir = os.path.dirname(block_path)
         lock_path = block_path + ".write.lock"
 
-        with portalocker.Lock(lock_path, "w", timeout=120, flags=portalocker.LOCK_EX):
-            if not overwrite and self.has_block(block_index):
-                return
-            if overwrite and self.has_block(block_index):
-                block_path_existing = self._block_path(block_index)
-                if os.path.exists(block_path_existing):
-                    os.remove(block_path_existing)
+        def _persist_block_sync() -> bool:
+            # Never hold an OS flock across an `await` on the event-loop thread:
+            # two coroutines writing the same block would self-deadlock the loop.
+            with portalocker.Lock(
+                lock_path, "w", timeout=120, flags=portalocker.LOCK_EX | _LOCK_NB
+            ):
+                if not overwrite and self.has_block(block_index):
+                    return False
 
-            with tempfile.NamedTemporaryFile(
-                mode="wb",
-                dir=block_dir,
-                prefix=f".block_{block_index:0>8}_",
-                suffix=".tmp",
-                delete=False,
-            ) as tmp:
-                tmp_path = tmp.name
+                with tempfile.NamedTemporaryFile(
+                    mode="wb",
+                    dir=block_dir,
+                    prefix=f".block_{block_index:0>8}_",
+                    suffix=".tmp",
+                    delete=False,
+                ) as tmp:
+                    tmp_path = tmp.name
 
-            try:
-                async with aiofiles.open(tmp_path, mode="wb") as f:
-                    await f.write(real_block_bytes)
-                    await f.flush()
-                await fastapi.concurrency.run_in_threadpool(self._fsync_path, tmp_path)
-                os.replace(tmp_path, block_path)
-                await fastapi.concurrency.run_in_threadpool(self._fsync_dir, block_dir)
-            finally:
-                if os.path.exists(tmp_path):
-                    os.remove(tmp_path)
+                try:
+                    with open(tmp_path, "wb") as f:
+                        f.write(real_block_bytes)
+                        f.flush()
+                    self._fsync_path(tmp_path)
+                    os.replace(tmp_path, block_path)
+                    self._fsync_dir(block_dir)
+                finally:
+                    if os.path.exists(tmp_path):
+                        os.remove(tmp_path)
+            return True
 
-        self._flush_header()
+        wrote = await fastapi.concurrency.run_in_threadpool(_persist_block_sync)
+        if wrote:
+            await fastapi.concurrency.run_in_threadpool(self._flush_header)
 
     @staticmethod
     def _fsync_path(path: str) -> None:

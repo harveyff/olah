@@ -165,3 +165,35 @@ async def test_hashing_does_not_block_the_event_loop(tmp_path):
     task.cancel()
     assert ticks > 1, "the loop ran other work while the file was hashed"
     assert time.monotonic() - start < 10
+
+
+@pytest.mark.asyncio
+async def test_concurrent_write_block_same_index_does_not_deadlock(tmp_path):
+    """Two coroutines writing the same block on the same event loop must not self-deadlock."""
+    cache_path = str(tmp_path / "concurrent_cache")
+    c0 = OlahCache.create(cache_path)
+    block_size = c0._get_block_size()
+    payload = b"A" * 64 + b"\x00" * (block_size - 64)
+    c0.resize(64)
+    c0.close()
+
+    caches = [OlahCache(cache_path) for _ in range(4)]
+    try:
+        # Must complete quickly without deadlocking on the per-block write lock.
+        await asyncio.wait_for(
+            asyncio.gather(*(c.write_block(0, payload) for c in caches)),
+            timeout=10,
+        )
+        # Concurrent overwrite + read must also never deadlock.
+        await asyncio.wait_for(
+            asyncio.gather(
+                caches[0].write_block(0, payload, overwrite=True),
+                caches[1].write_block(0, payload, overwrite=True),
+                caches[2].read_block(0),
+            ),
+            timeout=10,
+        )
+        assert await caches[0].read_block(0) == payload
+    finally:
+        for c in caches:
+            c.close()
