@@ -1,6 +1,8 @@
+import hashlib
 import importlib
 import gzip
 import json
+import os
 import sys
 import types
 from types import SimpleNamespace
@@ -19,7 +21,8 @@ def _load_proxy_files_module():
 
         class _Lock:
             def __init__(self, *args, **kwargs):
-                self._fh = open(args[0], kwargs.get("mode", "a+b"))
+                mode = args[1] if len(args) > 1 else kwargs.get("mode", "a+b")
+                self._fh = open(args[0], mode)
 
             def __enter__(self):
                 return self._fh
@@ -860,3 +863,170 @@ async def test_head_etag_is_not_cached_for_a_branch_or_when_caching_is_off(monke
     await _head(tmp_path, _SHA, allow_cache=False)
     assert len(calls) == 4
     assert not any(tmp_path.rglob("file.bin"))
+
+
+def _lfs_pathsinfo(size: int, sha256: str):
+    async def fake_pathsinfo_generator(*args, **kwargs):
+        row = {"size": size, "lfs": {"oid": sha256, "size": size}}
+        return ProxyResult(
+            status_code=200,
+            headers={"content-type": "application/json"},
+            body=single_chunk_body(json.dumps([row])),
+        )
+
+    return fake_pathsinfo_generator
+
+
+@pytest.mark.asyncio
+async def test_lfs_cache_reuses_content_addressed_blob_across_commits_and_renames(monkeypatch, tmp_path):
+    payload = b"model-weights-v1"
+    sha = hashlib.sha256(payload).hexdigest()
+    commit_a = "a" * 40
+    commit_b = "b" * 40
+    remote_calls = []
+
+    async def fake_remote(client, remote_info, cache_file, start_pos, end_pos):
+        remote_calls.append(remote_info.url)
+        yield payload[start_pos:end_pos]
+
+    async def fake_etag(*args, **kwargs):
+        return f'"{sha}"'
+
+    monkeypatch.setattr(proxy_files, "pathsinfo_generator", _lfs_pathsinfo(len(payload), sha))
+    monkeypatch.setattr(proxy_files, "_resource_etag", fake_etag)
+    monkeypatch.setattr(proxy_files, "_get_file_range_from_remote", fake_remote)
+
+    app = _make_app(tmp_path)
+    repos = tmp_path / "repos"
+
+    async def fetch(commit: str, file_path: str) -> bytes:
+        save_path = repos / "files" / "models" / "team" / "demo" / "resolve" / commit / file_path
+        head_path = repos / "heads" / "models" / "team" / "demo" / "resolve" / commit / file_path
+        save_path.parent.mkdir(parents=True, exist_ok=True)
+        head_path.parent.mkdir(parents=True, exist_ok=True)
+        res = await proxy_files._file_realtime_stream(
+            app=app,
+            repo_type="models",
+            org="team",
+            repo="demo",
+            file_path=file_path,
+            save_path=str(save_path),
+            head_path=str(head_path),
+            url=f"https://huggingface.co/team/demo/resolve/{commit}/{file_path}",
+            request=_make_request("GET"),
+            method="GET",
+            allow_cache=True,
+            commit=commit,
+        )
+        assert res.status_code == 200
+        return b"".join([chunk async for chunk in res.body])
+
+    assert await fetch(commit_a, "weights.strata") == payload
+    assert len(remote_calls) == 1
+    assert (repos / "files" / "models" / "team" / "demo" / "blobs" / sha / "meta.bin").is_file()
+
+    # New commit and even a renamed path with the same LFS SHA256 must serve from cache with zero upstream fetch.
+    assert await fetch(commit_b, "renamed/weights.strata") == payload
+    assert len(remote_calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_lfs_cache_reuses_verified_legacy_commit_cache_even_when_new_commit_is_partial(monkeypatch, tmp_path):
+    from olah.cache.integrity import _write_verified_marker
+
+    payload = b"legacy-commit-weights-data"
+    sha = hashlib.sha256(payload).hexdigest()
+    old_commit = "1" * 40
+    new_commit = "2" * 40
+    repos = tmp_path / "repos"
+
+    legacy_dir = repos / "files" / "models" / "team" / "demo" / "resolve" / old_commit / "model.strata"
+    cache = proxy_files.OlahCache.create(str(legacy_dir), block_size=16)
+    cache.resize(len(payload))
+    await cache.write_block(0, payload[:16])
+    await cache.write_block(1, payload[16:].ljust(16, b"\x00"))
+    cache.close()
+    _write_verified_marker(str(legacy_dir), sha)
+
+    # Simulate an incomplete partial download already started under the new commit.
+    partial_dir = repos / "files" / "models" / "team" / "demo" / "resolve" / new_commit / "model.strata"
+    partial = proxy_files.OlahCache.create(str(partial_dir), block_size=16)
+    partial.resize(len(payload))
+    await partial.write_block(0, payload[:16])
+    partial.close()
+
+    remote_calls = []
+
+    async def fail_remote(*args, **kwargs):
+        remote_calls.append(args)
+        raise AssertionError("upstream should not be called when a verified legacy cache exists")
+        yield b""
+
+    async def fake_etag(*args, **kwargs):
+        return f'"{sha}"'
+
+    monkeypatch.setattr(proxy_files, "pathsinfo_generator", _lfs_pathsinfo(len(payload), sha))
+    monkeypatch.setattr(proxy_files, "_resource_etag", fake_etag)
+    monkeypatch.setattr(proxy_files, "_get_file_range_from_remote", fail_remote)
+
+    head_path = repos / "heads" / "models" / "team" / "demo" / "resolve" / new_commit / "model.strata"
+    head_path.parent.mkdir(parents=True, exist_ok=True)
+    res = await proxy_files._file_realtime_stream(
+        app=_make_app(tmp_path),
+        repo_type="models",
+        org="team",
+        repo="demo",
+        file_path="model.strata",
+        save_path=str(partial_dir),
+        head_path=str(head_path),
+        url=f"https://huggingface.co/team/demo/resolve/{new_commit}/model.strata",
+        request=_make_request("GET"),
+        method="GET",
+        allow_cache=True,
+        commit=new_commit,
+    )
+    body = b"".join([chunk async for chunk in res.body])
+    assert body == payload
+    assert remote_calls == []
+
+    # Also verify relative repos_path like "./repos" (used in production configs.toml).
+    monkeypatch.chdir(tmp_path)
+    rel_new = os.path.join("./repos", "files/models/team/demo/resolve", new_commit, "model.strata")
+    resolved = proxy_files._resolve_lfs_cache_path(
+        "./repos", "models", "team", "demo", "model.strata", rel_new, sha, len(payload), True
+    )
+    assert os.path.normpath(resolved) == os.path.normpath(os.path.relpath(legacy_dir, tmp_path))
+
+
+@pytest.mark.asyncio
+async def test_lfs_cache_never_reuses_unverified_or_incomplete_legacy_cache(tmp_path):
+    from olah.cache.integrity import _write_verified_marker
+
+    payload = b"0123456789abcdef0123456789"
+    sha = hashlib.sha256(payload).hexdigest()
+    repos = tmp_path / "repos"
+    old_commit = "3" * 40
+    new_commit = "4" * 40
+
+    legacy_dir = repos / "files" / "models" / "team" / "demo" / "resolve" / old_commit / "model.strata"
+    new_dir = repos / "files" / "models" / "team" / "demo" / "resolve" / new_commit / "model.strata"
+    cache = proxy_files.OlahCache.create(str(legacy_dir), block_size=16)
+    cache.resize(len(payload))
+    await cache.write_block(0, payload[:16])
+    await cache.write_block(1, payload[16:].ljust(16, b"\x00"))
+    cache.close()
+
+    # 1. No sha256.verified marker -> must not reuse legacy dir, falls back to new blobs/{sha}.
+    chosen = proxy_files._resolve_lfs_cache_path(
+        str(repos), "models", "team", "demo", "model.strata", str(new_dir), sha, len(payload), True
+    )
+    assert chosen == str(repos / "files" / "models" / "team" / "demo" / "blobs" / sha)
+
+    # 2. Marker present, but a block was evicted (incomplete) -> must not reuse legacy dir.
+    _write_verified_marker(str(legacy_dir), sha)
+    (legacy_dir / "blocks" / "block_00000001.bin").unlink()
+    chosen2 = proxy_files._resolve_lfs_cache_path(
+        str(repos), "models", "team", "demo", "model.strata", str(new_dir), sha, len(payload), True
+    )
+    assert chosen2 == str(repos / "files" / "models" / "team" / "demo" / "blobs" / sha)
+

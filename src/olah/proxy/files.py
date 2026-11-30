@@ -24,7 +24,11 @@ from olah.constants import (
     OLAH_REMOTE_RETRY_MAX,
 )
 from olah.cache.olah_cache import OlahCache
-from olah.cache.integrity import lfs_sha256_from_pathsinfo, schedule_cache_sha256_verify
+from olah.cache.integrity import (
+    is_cache_verified,
+    lfs_sha256_from_pathsinfo,
+    schedule_cache_sha256_verify,
+)
 from olah.errors import error_entry_not_found, error_proxy_invalid_data, error_proxy_timeout
 from olah.proxy.pathsinfo import pathsinfo_generator
 from olah.utils.cache_utils import read_cache_request, write_cache_request
@@ -711,6 +715,108 @@ async def _remote_file_metadata(
         return None
     return RemoteFileMetadata(file_size=file_size, etag=response.headers.get("etag"))
 
+def _is_complete_cache(path: str, expected_size: int) -> bool:
+    if not os.path.isfile(os.path.join(path, "meta.bin")):
+        return False
+    try:
+        cache = OlahCache(path)
+    except Exception:
+        return False
+    try:
+        return (
+            cache.header is not None
+            and cache.header.file_size == expected_size
+            and cache.is_complete()
+        )
+    finally:
+        cache.close()
+
+
+def _is_complete_verified_cache(path: str, expected_sha256: str, expected_size: int) -> bool:
+    if not os.path.isdir(path) or not is_cache_verified(path, expected_sha256):
+        return False
+    return _is_complete_cache(path, expected_size)
+
+
+def _resolve_lfs_cache_path(
+    repos_path: Optional[str],
+    repo_type: str,
+    org: str,
+    repo: str,
+    file_path: str,
+    default_save_path: str,
+    lfs_sha256: Optional[str],
+    file_size: int,
+    allow_cache: bool,
+) -> str:
+    """
+    Choose the OlahCache directory for an LFS file so unchanged blobs are
+    reused across commits within the same repository instead of re-downloaded.
+
+    Priority:
+      1. `default_save_path` if it is already complete (keeps legacy caches).
+      2. Repo-scoped content-addressed dir `files/{repo_type}/{org_repo}/blobs/{sha256}`
+         if it is already complete.
+      3. Any other commit's verified complete cache of the same `file_path`
+         under `files/{repo_type}/{org_repo}/resolve/<other_commit>/{file_path}`.
+      4. An in-progress `blobs/{sha256}` dir if it exists (shared across commits).
+      5. An in-progress `default_save_path` dir if it exists (preserves partial blocks).
+      6. New `blobs/{sha256}` dir when caching is allowed, so future commits hit
+         step 2 in O(1).
+    """
+    if not repos_path or not lfs_sha256:
+        return default_save_path
+
+    if _is_complete_cache(default_save_path, file_size):
+        return default_save_path
+
+    org_repo = get_org_repo(org, repo)
+    blob_path = os.path.join(
+        repos_path, "files", repo_type, org_repo, "blobs", lfs_sha256
+    )
+    if _is_complete_cache(blob_path, file_size):
+        return blob_path
+
+    rel_file = file_path.lstrip("/")
+    resolve_root = os.path.join(repos_path, "files", repo_type, org_repo, "resolve")
+    norm_default = os.path.normpath(default_save_path)
+    try:
+        with os.scandir(resolve_root) as it:
+            for entry in it:
+                if not entry.is_dir():
+                    continue
+                candidate = os.path.join(entry.path, rel_file)
+                norm_entry = os.path.normpath(entry.path)
+                norm_candidate = os.path.normpath(candidate)
+                try:
+                    if os.path.commonpath([norm_entry, norm_candidate]) != norm_entry:
+                        continue
+                except ValueError:
+                    continue
+                if norm_candidate == norm_default:
+                    continue
+                if _is_complete_verified_cache(candidate, lfs_sha256, file_size):
+                    logger.info(
+                        "Reusing verified LFS cache %s for %s (sha256=%s)",
+                        candidate,
+                        default_save_path,
+                        lfs_sha256[:12],
+                    )
+                    return candidate
+    except OSError:
+        pass
+
+    if os.path.isfile(os.path.join(blob_path, "meta.bin")):
+        return blob_path
+    if os.path.isfile(os.path.join(default_save_path, "meta.bin")):
+        return default_save_path
+    if not allow_cache:
+        return default_save_path
+
+    make_dirs(blob_path)
+    return blob_path
+
+
 async def _file_realtime_stream(
     app,
     save_path: str,
@@ -795,8 +901,21 @@ async def _file_realtime_stream(
         if "size" not in pathinfo:
             return await error_result(error_proxy_timeout())
         file_size = pathinfo["size"]
+        lfs_sha256 = lfs_sha256_from_pathsinfo(pathinfo)
         if OLAH_CACHE_SHA256_VERIFY:
-            expected_lfs_sha256 = lfs_sha256_from_pathsinfo(pathinfo)
+            expected_lfs_sha256 = lfs_sha256
+        if method.lower() != "head":
+            save_path = _resolve_lfs_cache_path(
+                repos_path=getattr(app.state.app_settings.config, "repos_path", None),
+                repo_type=repo_type,
+                org=org,
+                repo=repo,
+                file_path=file_path,
+                default_save_path=save_path,
+                lfs_sha256=lfs_sha256,
+                file_size=file_size,
+                allow_cache=allow_cache,
+            )
         etag = await _file_etag(
             head_path=head_path,
             commit=commit,
